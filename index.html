@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>QUIC视频通话 - 阶段一原型</title>
+    <style>
+        body { font-family: sans-serif; background: #1a1a1a; color: white; text-align: center; padding: 20px; }
+        .video-container { display: flex; justify-content: center; gap: 20px; margin-top: 20px; }
+        video, canvas { width: 480px; height: 360px; background: #000; border-radius: 8px; border: 2px solid #333; }
+        button { padding: 10px 20px; font-size: 16px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; }
+        button:hover { background: #0056b3; }
+    </style>
+</head>
+<body>
+
+    <h1>WebCodecs 编解码闭环测试</h1>
+    <p>这个测试不走网络，纯本地：采集 ➔ 编码 ➔ 解码 ➔ 渲染</p>
+    <button id="startBtn">开启摄像头并开始测试</button>
+
+    <div class="video-container">
+        <div>
+            <h3>1. 原始摄像头画面 (&lt;video&gt;)</h3>
+            <video id="localVideo" autoplay playsinline muted></video>
+        </div>
+        <div>
+            <h3>2. 编码再解码后的画面 (&lt;canvas&gt;)</h3>
+            <canvas id="outputCanvas"></canvas>
+        </div>
+    </div>
+
+    <script>
+        const startBtn = document.getElementById('startBtn');
+        const localVideo = document.getElementById('localVideo');
+        const outputCanvas = document.getElementById('outputCanvas');
+        const ctx = outputCanvas.getContext('2d');
+
+        startBtn.addEventListener('click', async () => {
+            startBtn.disabled = true;
+            startBtn.innerText = "正在测试中...";
+
+            try {
+                // 1. 采集：请求摄像头权限并获取视频流
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+                localVideo.srcObject = stream;
+
+                // 2. 初始化解码器 (Decoder)：负责把压缩包还原成画面并画在 Canvas 上
+                const decoder = new VideoDecoder({
+                    output: (videoFrame) => {
+                        // 当解码器解出一帧画面时，触发这个回调，把它画到网页上
+                        ctx.drawImage(videoFrame, 0, 0, outputCanvas.width, outputCanvas.height);
+                        videoFrame.close(); // 释放内存，非常重要！
+                    },
+                    error: (e) => console.error("解码错误:", e)
+                });
+                
+                // 配置解码器参数（必须和编码器一致，这里使用 H.264 基础型）
+                decoder.configure({ codec: 'avc1.42E01F', width: 640, height: 480 });
+
+                // 3. 初始化编码器 (Encoder)：负责把原始画面压缩
+                const encoder = new VideoEncoder({
+                    output: (encodedChunk, metadata) => {
+                        // 【关键点】：encodedChunk 就是未来要通过 QUIC 传输的二进制数据！
+                        // 阶段一我们没有网络，所以直接把编码后的数据“喂”给解码器
+                        decoder.decode(encodedChunk);
+                    },
+                    error: (e) => console.error("编码错误:", e)
+                });
+
+                encoder.configure({
+                    codec: 'avc1.42E01F', // H.264 Codec 字符串
+                    width: 640,
+                    height: 480,
+                    bitrate: 1_000_000, // 1 Mbps 码率
+                    framerate: 30,
+                    latencyMode: 'realtime' // 实时低延迟模式
+                });
+
+                // 4. 拆包并驱动流水线：从数据流中不断读取原始图片喂给编码器
+                const videoTrack = stream.getVideoTracks()[0];
+                const trackProcessor = new MediaStreamTrackProcessor({ track: videoTrack });
+                const reader = trackProcessor.readable.getReader();
+
+                async function readFrames() {
+                    while (true) {
+                        const { done, value: videoFrame } = await reader.read();
+                        if (done) break;
+
+                        // 喂给编码器，并传入是否强制关键帧等配置
+                        encoder.encode(videoFrame, { keyFrame: false });
+                        videoFrame.close(); // 释放原始帧内存
+                    }
+                }
+                
+                // 启动循环读取
+                readFrames();
+
+            } catch (err) {
+                console.error("初始化失败:", err);
+                alert("无法获取摄像头，请确保在 HTTPS 环境或 localhost 下运行，并允许权限。");
+            }
+        });
+    </script>
+</body>
+</html>
